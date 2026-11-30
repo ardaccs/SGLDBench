@@ -603,11 +603,12 @@ function partitions = BuildGenericLeftRightNodeHalos( ...
 
         nLeft = numel(leftShared);
 
-        % Check that the shared nodes are already a prefix.
-        assert(isequal( ...
-            P.globalNodeIds(1:nLeft), ...
-            leftShared(:)), ...
-            'Left interface is not a contiguous prefix.');
+        % Shared nodes need not form a contiguous prefix. The MGPU
+        % solver uses explicit interface indices and ownedNodeMask.
+        % Retain the count as metadata only; do not reorder local nodes.
+        [found, leftSharedLocal] = ismember(leftShared(:), P.globalNodeIds(:));
+        assert(all(found), 'Invalid left shared-node mapping.');
+        P.leftSharedLocal = int32(leftSharedLocal(:));
 
         P.numLeftSharedNodes = int32(nLeft);
 

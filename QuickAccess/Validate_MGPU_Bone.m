@@ -22,7 +22,7 @@ solverData = struct();
 % Report shared-node differences in the final MGPU solution.
 % This is a relative infinity-norm tolerance; also consider the solver tol_.
 sharedSolutionTolerance = 1e-8;
-resolutions = [512];  % After R512 passes, change to [512, 1200].
+resolutions = [1200];  % After R512 passes, change to [512, 1200].
 numTests = numel(resolutions);
 resolutionResults = zeros(numTests, 1);
 numElementsResults = zeros(numTests, 1);

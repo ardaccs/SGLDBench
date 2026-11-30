@@ -183,9 +183,9 @@ function Solving_BuildingMeshHierarchy_MGPU()
                 % Determine split axis from finest level
                 finest = meshHierarchy_(1);
 
-                finestDims = int32([finest.resX, finest.resY, finest.resZ]);
+                finestDims = double([finest.resX, finest.resY, finest.resZ]);
                 splitAxis = int32(finest.partitionSplitAxis);
-                finestEdges = int32(finest.partitionEdges(:)');
+                finestEdges = double(finest.partitionEdges(:)');
 
                 % Project finest partition onto CURRENT hierarchy level
                 current = meshHierarchy_(ii);
@@ -214,7 +214,15 @@ function Solving_BuildingMeshHierarchy_MGPU()
                     'Level %d: invalid currentAxisLength: %s', ...
                     ii, mat2str(currentAxisLength));
 
-                edges = round(finestEdges / finestAxisLength * currentAxisLength);
+                % Project in floating point: integer division rounds prematurely.
+                assert(finestAxisLength > 0 && ...
+                    all(isfinite(finestEdges)) && ...
+                    finestEdges(1) == 0 && finestEdges(end) == finestAxisLength && ...
+                    all(diff(finestEdges) > 0), ...
+                    'Invalid finest-level partition edges.');
+                assert(currentAxisLength >= numGPUs, ...
+                    'Level %d is too coarse for %d GPU slabs.', ii, numGPUs);
+                edges = round((finestEdges ./ finestAxisLength) .* currentAxisLength);
                 edges(1) = 0;
                 edges(end) = currentAxisLength;
                 % Ensure valid non-empty slabs if possible
@@ -555,6 +563,8 @@ function partitions = BuildGenericLeftRightNodeHalos( ...
         end
         partitions{g} = P;
     end
+
+
     %% Pass 3: create sender-side lists directly from neighbor receive lists.
     for g = 1:numGPUs
         P = partitions{g};
@@ -576,6 +586,31 @@ function partitions = BuildGenericLeftRightNodeHalos( ...
             P.halo.right.sendGlobalNodeIds = int32( ...
                 rightNeighbor.halo.left.globalNodeIds(:));
         end
+        partitions{g} = P;
+    end
+
+    for g = 1:numGPUs
+
+        P = partitions{g};
+
+        if g > 1
+            leftShared = intersect( ...
+                P.globalNodeIds, ...
+                partitions{g-1}.globalNodeIds);
+        else
+            leftShared = int32([]);
+        end
+
+        nLeft = numel(leftShared);
+
+        % Check that the shared nodes are already a prefix.
+        assert(isequal( ...
+            P.globalNodeIds(1:nLeft), ...
+            leftShared(:)), ...
+            'Left interface is not a contiguous prefix.');
+
+        P.numLeftSharedNodes = int32(nLeft);
+
         partitions{g} = P;
     end
 end

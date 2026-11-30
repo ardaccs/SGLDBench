@@ -7,7 +7,7 @@ addpath('../src/MEXfuncs/');
 %% Multi-GPU configuration
 % Compile the multi-GPU CUDA source with this MEX name, or change it here.
 mgpuMexName = 'Solving_MGPCG_MGPU_local';
-numGPUs = 2;            % Number of GPUs / partitions to validate (>= 2).
+numGPUs = 4;            % Number of GPUs / partitions to validate (>= 2).
 assert(numGPUs >= 2 && numGPUs == floor(numGPUs), ...
     'For multi-GPU validation, numGPUs must be an integer >= 2.');
 % Required solver values are read from meshHierarchy_(1) or

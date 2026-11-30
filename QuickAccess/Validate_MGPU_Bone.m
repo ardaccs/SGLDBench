@@ -22,7 +22,7 @@ solverData = struct();
 % Report shared-node differences in the final MGPU solution.
 % This is a relative infinity-norm tolerance; also consider the solver tol_.
 sharedSolutionTolerance = 1e-8;
-resolutions = [512, 1200];
+resolutions = [512];  % After R512 passes, change to [512, 1200].
 numTests = numel(resolutions);
 resolutionResults = zeros(numTests, 1);
 numElementsResults = zeros(numTests, 1);
@@ -125,7 +125,7 @@ for testIndex = 1:numTests
         solverDataThisTest.fixedDOFIds = int32(fineFixed);
     end
     hierarchyTimer = tic;
-    %% 4a. Preserve the CPU hierarchy; adapt spans only for the GPU builder.
+    %% *4a.* Preserve the CPU hierarchy; adapt spans only for the GPU builder.
     % The MATLAB mesh stores the transition span on the DESTINATION level:
     % [0, 4, 2] for the current Bone hierarchy. The GPU builder expects
     % the span on the SOURCE level: [4, 2].
@@ -140,14 +140,14 @@ for testIndex = 1:numTests
         gpuMeshHierarchy(level).spanWidth = span;
         fprintf('Level %d -> %d: spanWidth = %d\n', level, level+1, span);
     end
-    %% 4b. Use exactly the Jacobi damping from the CPU V-cycle.
+    %% *4b.* Use exactly the Jacobi damping from the CPU V-cycle.
     assert(isnumeric(weightFactorJacobi_) && isreal(weightFactorJacobi_) && ...
            isscalar(weightFactorJacobi_) && isfinite(weightFactorJacobi_) && ...
            weightFactorJacobi_ > 0, ...
            'Global weightFactorJacobi_ is not initialized correctly.');
     solverDataThisTest.jacobiOmega = double(weightFactorJacobi_);
     fprintf('Using CPU Jacobi omega = %.6f\n', solverDataThisTest.jacobiOmega);
-    %% 4c. Match the coarsest reduced stiffness matrix to its free DOFs.
+    %% *4c.* Match the coarsest reduced stiffness matrix to its free DOFs.
     coarse = meshHierarchy_(end);
     assert(isfield(coarse, 'Kfree') && ~isempty(coarse.Kfree), ...
         'Coarsest Kfree was not assembled.');
@@ -198,14 +198,12 @@ for testIndex = 1:numTests
         error(['Could not recover the coarsest free DOF indices. ' ...
                'Save the exact mapping during assembly.']);
     end
-
     free = double(free(:));
     assert(numel(free) == nMatrix && ...
            numel(unique(free)) == nMatrix && ...
            all(isfinite(free) & free == floor(free) & ...
                free >= 1 & free <= nTotal), ...
            'Recovered coarse free DOFs do not match Kfree.');
-
     % Check that both masks agree with the reduced matrix ordering.
     if isfield(coarse, 'fixedDOFs') && ~isempty(coarse.fixedDOFs)
         fixedRaw = coarse.fixedDOFs(:);
@@ -225,13 +223,11 @@ for testIndex = 1:numTests
              'Check boundary conditions and Kfree assembly ordering.']);
         fprintf('Coarsest fixed DOFs: %d\n', nTotal - numel(expectedFree));
     end
-
     solverDataThisTest.coarseKFree = Kfree;
     solverDataThisTest.coarseFreeDOFIds = int32(free);
     fprintf('Free DOF mapping source: %s\n', mappingSource);
     fprintf('Validated coarse free DOFs: %d\n', numel(free));
     fprintf('Coarsest matrix NNZ: %d\n', nnz(Kfree));
-
     H_ = Build_GPU_Hierarchy_MGPU_2( ...
         gpuMeshHierarchy, numGPUs, solverDataThisTest);
     hierarchyTime = toc(hierarchyTimer);
@@ -305,31 +301,27 @@ for testIndex = 1:numTests
     fprintf('\nUsing multi-GPU CUDA MEX:\n%s\n', mexPath);
     %% 6. Multi-GPU CUDA solve and global reconstruction
     fprintf('\n--- Running CUDA MGPCG (%d GPUs) ---\n', numGPUs);
-    gpuTimer = tic;
     % Five inputs: global b, tolerance, max iterations, global y0, H.
+    % Optional fourth output verifies shared replicas before discarding them.
     % The MEX itself splits the vectors across GPUs and assembles a
     % global displacement vector using ownedNodeMask.
     fprintf('\n--- CUDA halo compatibility diagnostics ---\n');
-
     for g = 1:numGPUs
         P = H_.partitions{g};
-
         for l = 1:numLevels
-            map = double(P.nodMapForward{l}(:));
-
+            map = P.nodMapForward{l}(:);
             nNormal = double(P.numNodes(l));
             nHalo = double(P.numBufferNodes(l));
-
             fprintf(['GPU %d level %d: normal=%d, halo=%d, ' ...
                     'maxMap=%d, haloReferences=%d\n'], ...
                 g-1, l, nNormal, nHalo, max(map), ...
                 nnz(map > nNormal));
-
             assert(all(map >= 0 & map <= nNormal + nHalo), ...
                 'GPU %d level %d has invalid halo indices.', g-1, l);
         end
     end
-    [U_gpu_raw, gpuIterations, gpuReportedRelres] = feval( ...
+    gpuTimer = tic;
+    [U_gpu_raw, gpuIterations, gpuReportedRelres, mexSharedMismatch] = feval( ...
         mgpuMexName, F_, tol_, maxIT_, U0, H_);
     gpuTime = toc(gpuTimer);
     assert(isnumeric(gpuIterations) && isscalar(gpuIterations) && ...
@@ -342,6 +334,11 @@ for testIndex = 1:numTests
         'MGPU reported residual must be a finite nonnegative scalar.');
     [U_gpu, sharedMismatch] = assembleMGPUOutput( ...
         U_gpu_raw, H_, globalFinestDOFs);
+    if isnumeric(U_gpu_raw)
+        sharedMismatch = mexSharedMismatch;
+    end
+    assert(isscalar(sharedMismatch) && isfinite(sharedMismatch) && sharedMismatch >= 0, ...
+        'MEX shared-node mismatch must be a finite nonnegative scalar.');
     fprintf('CUDA end-to-end time:    %.6f s\n', gpuTime);
     fprintf('CUDA iterations:         %d\n', gpuIterations);
     fprintf('CUDA reported relres:    %.6e\n', gpuReportedRelres);
@@ -525,16 +522,16 @@ fprintf('FINAL MULTI-GPU BONE BENCHMARK RESULTS\n');
 fprintf('============================================================\n');
 disp(results);
 save( ...
-    fullfile(outPath_, 'Bone_512_1200_MGPU_Results.mat'), ...
+    fullfile(outPath_, 'Bone_MGPU_Results.mat'), ...
     'results');
 writetable( ...
     results, ...
-    fullfile(outPath_, 'Bone_512_1200_MGPU_Results.csv'));
+    fullfile(outPath_, 'Bone_MGPU_Results.csv'));
 fprintf('\nResults saved to:\n');
 fprintf('%s\n', ...
-    fullfile(outPath_, 'Bone_512_1200_MGPU_Results.mat'));
+    fullfile(outPath_, 'Bone_MGPU_Results.mat'));
 fprintf('%s\n', ...
-    fullfile(outPath_, 'Bone_512_1200_MGPU_Results.csv'));
+    fullfile(outPath_, 'Bone_MGPU_Results.csv'));
 %% Local validation functions (MATLAB R2016b or newer supports script functions).
 function validateMGPUHierarchy(H, numGPUs, numLevels, globalFinestNodes)
 % Validate information that both the local-vector splitter and the current

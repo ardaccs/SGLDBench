@@ -1083,7 +1083,7 @@ static const mxArray* requireCellEntry(const mxArray* cell, mwIndex index,
 }
 static void requireRealDoubleArray(const mxArray* value, mwSize n, const char* what)
 {
-    if (!value || !mxIsDouble(value) || mxIsComplex(value) || mxGetNumberOfElements(value)!=n)
+    if (!value || !mxIsDouble(value) || mxIsSparse(value) || mxIsComplex(value) || mxGetNumberOfElements(value)!=n)
         throw std::runtime_error(std::string(what)+" must be a real double array of the required size.");
 }
 static void requireInt32Array(const mxArray* value, mwSize n, const char* what)
@@ -1110,8 +1110,9 @@ static void validateOneBasedIds(const int32_t* ids,size_t count,int upperBound,
 
 // Partition contract: H.partitions is a cell array of per-GPU hierarchy structs.
 // Per-GPU fields match the single-GPU hierarchy, plus globalNodeIds{level},
-// optionally ownedNodeMask{level}, leftHalo/rightHalo{level} and leftInterface/
-// rightInterface (struct or cell). The shared H supplies Ke, jacobiOmega,
+// optionally ownedNodeMask{level}, and flat left/right HaloSendLocal and
+// HaloSendDestLocal cells plus finest InterfaceSendLocal/InterfaceSendDestLocal.
+// The shared H supplies Ke, jacobiOmega,
 // coarseKFree, coarseFreeDOFIds and global input/output vectors.
 static const mxArray* optionalField(const mxArray* H, const char* name)
 {
@@ -1133,42 +1134,33 @@ static std::vector<int32_t> readIndexVector(const mxArray* a, int upper,
     if (!a || !mxIsInt32(a) || mxIsComplex(a) || mxGetNumberOfElements(a) > mwSize(INT_MAX))
         throw std::runtime_error(std::string(what) + " must be an int32 array.");
     const size_t count = mxGetNumberOfElements(a);
+    if (count == 0) return {};
     const int32_t* p = static_cast<const int32_t*>(mxGetData(a));
     validateOneBasedIds(p, count, upper, allowZero, what);
     return std::vector<int32_t>(p, p + count);
 }
 
-static void readSideIndices(const mxArray* sideMx, HaloSide& side,
-                            int ownNodes, const char* description)
+// The MATLAB builder exports flat per-level halo cells and finest interface vectors.
+// A send index is a normal local node; the destination is checked against its receiver.
+template <typename Side>
+static void readFlatSide(const mxArray* P, const char* sendName,
+                         const char* destName, int level, int ownNodes, Side& side)
 {
-    if (!sideMx || mxIsEmpty(sideMx)) return;
-    if (!mxIsStruct(sideMx) || mxGetNumberOfElements(sideMx) != 1)
-        throw std::runtime_error(std::string(description) + " must be a scalar struct.");
-    const mxArray* send = mxGetField(sideMx, 0, "sendLocal");
-    const mxArray* dest = mxGetField(sideMx, 0, "sendDestLocal");
-    if (!send || !dest)
-        throw std::runtime_error(std::string(description) + " needs sendLocal and sendDestLocal.");
-    side.sendLocal = readIndexVector(send, ownNodes, false, description);
-    // Destination indices checked against receiver after all partitions parsed.
-    side.sendDestLocal = readIndexVector(dest, INT_MAX, false, description);
+    const mxArray* send = requireField(P, sendName);
+    const mxArray* dest = requireField(P, destName);
+    if (level >= 0) {
+        send = requireCellEntry(send, level, sendName);
+        dest = requireCellEntry(dest, level, destName);
+    }
+    side.sendLocal = readIndexVector(send, ownNodes, false, sendName);
+    side.sendDestLocal = readIndexVector(dest, INT_MAX, false, destName);
     if (side.sendLocal.size() != side.sendDestLocal.size())
-        throw std::runtime_error(std::string(description) + " index counts disagree.");
+        throw std::runtime_error(std::string(sendName) + " / destination count mismatch.");
 }
 
-static void readSideIndices(const mxArray* sideMx, InterfaceSide& side,
-                            int ownNodes, const char* description)
+static size_t bufferedDOFs(const Level& L)
 {
-    if (!sideMx || mxIsEmpty(sideMx)) return;
-    if (!mxIsStruct(sideMx) || mxGetNumberOfElements(sideMx) != 1)
-        throw std::runtime_error(std::string(description) + " must be a scalar struct.");
-    const mxArray* send = mxGetField(sideMx, 0, "sendLocal");
-    const mxArray* dest = mxGetField(sideMx, 0, "sendDestLocal");
-    if (!send || !dest)
-        throw std::runtime_error(std::string(description) + " needs sendLocal and sendDestLocal.");
-    side.sendLocal = readIndexVector(send, ownNodes, false, description);
-    side.sendDestLocal = readIndexVector(dest, INT_MAX, false, description);
-    if (side.sendLocal.size() != side.sendDestLocal.size())
-        throw std::runtime_error(std::string(description) + " index counts disagree.");
+    return size_t(3) * (size_t(L.numNodes) + size_t(L.numBufferNodes));
 }
 
 static size_t calculateRequiredGPUBytes(const singleGPUData& G)
@@ -1178,9 +1170,13 @@ static size_t calculateRequiredGPUBytes(const singleGPUData& G)
     addBytes(bytes, fine.numElements, sizeof(double));
     for (int l = 0; l + 1 < G.numLevels; ++l)
         addBytes(bytes, G.levels[l].numDOFs, sizeof(double));
-    addBytes(bytes, 4 * size_t(fine.numDOFs), sizeof(double));
-    for (int l = 1; l < G.numLevels; ++l)
-        addBytes(bytes, 2 * size_t(G.levels[l].numDOFs), sizeof(double));
+    // y, p and Ap are normal-sized; r aliases the buffered finest RHS.
+    addBytes(bytes, 3 * size_t(fine.numDOFs), sizeof(double));
+    addBytes(bytes, bufferedDOFs(fine), sizeof(double));
+    for (int l = 1; l < G.numLevels; ++l) {
+        addBytes(bytes, bufferedDOFs(G.levels[l]), sizeof(double));
+        addBytes(bytes, bufferedDOFs(G.levels[l]), sizeof(double));
+    }
     addBytes(bytes, G.partialCount + 1, sizeof(double));
     for (const Level& L : G.levels)
         for (const HaloSide* p : {&L.left, &L.right})
@@ -1214,7 +1210,7 @@ static void initializeGPUHierarchy(std::vector<singleGPUData>& Gs,
 {
     if (!H || !mxIsStruct(H) || mxGetNumberOfElements(H) != 1)
         throw std::runtime_error("H must be a scalar struct.");
-    if (!mxIsDouble(bMx) || mxIsComplex(bMx) || !mxIsDouble(yMx) ||
+    if (!mxIsDouble(bMx) || mxIsSparse(bMx) || mxIsSparse(yMx) || mxIsComplex(bMx) || !mxIsDouble(yMx) ||
         mxIsComplex(yMx) || mxGetNumberOfElements(bMx) != mxGetNumberOfElements(yMx) ||
         mxGetNumberOfElements(bMx) == 0 || mxGetNumberOfElements(bMx) % 3)
         throw std::runtime_error("b and y0 must be equal-length real double arrays of 3 DOFs/node.");
@@ -1266,9 +1262,9 @@ static void initializeGPUHierarchy(std::vector<singleGPUData>& Gs,
         G.levels.resize(G.numLevels);
         G.spanWidths.resize(G.numLevels-1);
 
-        const char* names[] = {"resX", "resY", "resZ", "numNodes", "numElements", "numDOFs", "spanWidth"};
-        const int32_t* arrays[7];
-        for (int f=0; f<7; ++f) {
+        const char* names[] = {"resX", "resY", "resZ", "numNodes", "numElements", "numDOFs", "spanWidth", "numBufferNodes"};
+        const int32_t* arrays[8];
+        for (int f=0; f<8; ++f) {
             const mxArray* a = requireField(P, names[f]);
             requireInt32Array(a, f==6 ? nlev-1 : nlev, names[f]);
             arrays[f] = static_cast<const int32_t*>(mxGetData(a));
@@ -1286,9 +1282,12 @@ static void initializeGPUHierarchy(std::vector<singleGPUData>& Gs,
             Level& L=G.levels[l];
             L.nx=arrays[0][l]; L.ny=arrays[1][l]; L.nz=arrays[2][l];
             L.numNodes=arrays[3][l]; L.numElements=arrays[4][l]; L.numDOFs=arrays[5][l];
-            if (L.nx<0 || L.ny<0 || L.nz<0 || L.numNodes<=0 || L.numElements<=0 ||
-                L.numNodes > INT_MAX/3 || L.numDOFs != 3*L.numNodes)
-                throw std::runtime_error("Invalid partition level dimensions.");
+            L.numBufferNodes=arrays[7][l];
+            if (L.nx<0 || L.ny<0 || L.nz<0 || L.numNodes<=0 || L.numElements<0 ||
+                (l==0 && L.numElements==0) || L.numNodes > INT_MAX/3 ||
+                L.numDOFs != 3*L.numNodes || L.numBufferNodes<0 ||
+                L.numBufferNodes > INT_MAX/3-L.numNodes)
+                throw std::runtime_error("Invalid partition level dimensions or buffered DOF count.");
             L.numGridNodes=checkedMultiply(checkedMultiply(size_t(L.nx)+1,
                                   size_t(L.ny)+1),size_t(L.nz)+1);
             if (L.numGridNodes>size_t(INT_MAX))
@@ -1306,7 +1305,20 @@ static void initializeGPUHierarchy(std::vector<singleGPUData>& Gs,
             L.h_nodGridId=static_cast<const int32_t*>(mxGetData(gridMx));
             L.h_nodMapForward=static_cast<const int32_t*>(mxGetData(mapMx));
             validateOneBasedIds(L.h_nodGridId,L.numNodes,int(L.numGridNodes),false,"nodGridId");
-            validateOneBasedIds(L.h_nodMapForward,L.numGridNodes,L.numNodes,true,"nodMapForward");
+            validateOneBasedIds(L.h_nodMapForward,L.numGridNodes,
+                                L.numNodes+L.numBufferNodes,true,"nodMapForward");
+            for (int i=0;i<L.numNodes;++i)
+                if (L.h_nodMapForward[L.h_nodGridId[i]-1]!=i+1)
+                    throw std::runtime_error("nodGridId and nodMapForward disagree on a normal node.");
+            // Every appended slot must be referenced exactly once by the dense map.
+            std::vector<uint8_t> slots(size_t(L.numNodes)+L.numBufferNodes,0);
+            for (size_t i=0;i<L.numGridNodes;++i) {
+                const int32_t id=L.h_nodMapForward[i];
+                if (id && slots[id-1]++)
+                    throw std::runtime_error("Duplicate local node index in nodMapForward.");
+            }
+            if (std::find(slots.begin(),slots.end(),uint8_t(0))!=slots.end())
+                throw std::runtime_error("Unmapped normal or halo slot in nodMapForward.");
             L.globalNodeIds=readIndexVector(requireCellEntry(globalIds,l,"globalNodeIds"),
                                              INT_MAX,false,"globalNodeIds");
             if (L.globalNodeIds.size()!=size_t(L.numNodes))
@@ -1336,8 +1348,8 @@ static void initializeGPUHierarchy(std::vector<singleGPUData>& Gs,
             }
             L.left.neighborGPU=g>0 ? g-1 : -1;
             L.right.neighborGPU=g+1<ng ? g+1 : -1;
-            readSideIndices(optionalLevelField(P,"leftHalo",l),L.left,L.numNodes,"leftHalo");
-            readSideIndices(optionalLevelField(P,"rightHalo",l),L.right,L.numNodes,"rightHalo");
+            readFlatSide(P,"leftHaloSendLocal","leftHaloSendDestLocal",l,L.numNodes,L.left);
+            readFlatSide(P,"rightHaloSendLocal","rightHaloSendDestLocal",l,L.numNodes,L.right);
             if ((g==0 && !L.left.sendLocal.empty()) ||
                 (g==ng-1 && !L.right.sendLocal.empty()))
                 throw std::runtime_error("Halo declared on an external boundary.");
@@ -1352,10 +1364,10 @@ static void initializeGPUHierarchy(std::vector<singleGPUData>& Gs,
                             fine.numNodes,false,"eNodMat{1}");
         fine.leftInterface.neighborGPU=g>0 ? g-1:-1;
         fine.rightInterface.neighborGPU=g+1<ng ? g+1:-1;
-        readSideIndices(optionalLevelField(P,"leftInterface",0),fine.leftInterface,
-                        fine.numNodes,"leftInterface");
-        readSideIndices(optionalLevelField(P,"rightInterface",0),fine.rightInterface,
-                        fine.numNodes,"rightInterface");
+        readFlatSide(P,"leftInterfaceSendLocal","leftInterfaceSendDestLocal",-1,
+                     fine.numNodes,fine.leftInterface);
+        readFlatSide(P,"rightInterfaceSendLocal","rightInterfaceSendDestLocal",-1,
+                     fine.numNodes,fine.rightInterface);
         G.partialCount=gridSizeFor(fine.numNodes,256);
         G.localB.resize(fine.numDOFs); G.localY.resize(fine.numDOFs);
         for (int node=0;node<fine.numNodes;++node) {
@@ -1419,67 +1431,83 @@ static void initializeGPUHierarchy(std::vector<singleGPUData>& Gs,
             throw std::runtime_error("Global finest b/y0 contains nodes not owned by a partition.");
     }
 
-    // Cross-check that peer copy mappings refer to the same global node.
+    // Validate incoming transfer halos by global dense-grid ID. Appended
+    // slots do NOT appear in the receiver's normal globalNodeIds array.
     for (int g=0;g<ng;++g) {
         for (int l=0;l<nlev;++l) {
-            Level& L=Gs[g].levels[l];
-            for (bool right : {false,true}) {
-                HaloSide& S=right?L.right:L.left;
-                if (S.sendLocal.empty()) continue;
-                const Level& dst=Gs[S.neighborGPU].levels[l];
+            const Level& L=Gs[g].levels[l];
+            const Level& reference=Gs[0].levels[l];
+            if (L.nx!=reference.nx || L.ny!=reference.ny || L.nz!=reference.nz ||
+                (l+1<nlev && Gs[g].spanWidths[l]!=Gs[0].spanWidths[l]))
+                throw std::runtime_error("Partition level geometry or spanWidth differs across GPUs.");
+            std::vector<uint8_t> received(L.numBufferNodes,0);
+            for (bool fromRight : {false,true}) {
+                const int neighbor=g+(fromRight?1:-1);
+                if (neighbor<0 || neighbor>=ng) continue;
+                const Level& src=Gs[neighbor].levels[l];
+                const HaloSide& S=fromRight?src.left:src.right;
+                if (src.nx!=L.nx || src.ny!=L.ny || src.nz!=L.nz)
+                    throw std::runtime_error("Halo peers have different grid geometry.");
                 for (size_t j=0;j<S.sendLocal.size();++j) {
-                    const int a=S.sendLocal[j]-1,b=S.sendDestLocal[j]-1;
-                    if (b<0 || b>=dst.numNodes ||
-                        L.globalNodeIds[a]!=dst.globalNodeIds[b])
-                        throw std::runtime_error("Halo source and receiver global IDs disagree.");
-                    if (j && S.sendDestLocal[j]!=S.sendDestLocal[j-1]+1)
+                    const int a=S.sendLocal[j]-1;
+                    const int b=S.sendDestLocal[j];
+                    if (b<=L.numNodes || b>L.numNodes+L.numBufferNodes ||
+                        L.h_nodMapForward[src.h_nodGridId[a]-1]!=b)
+                        throw std::runtime_error("Halo source grid ID and appended receiver slot disagree.");
+                    if (received[b-L.numNodes-1]++)
+                        throw std::runtime_error("Multiple sends target the same halo slot.");
+                    if (j && b!=S.sendDestLocal[j-1]+1)
                         throw std::runtime_error("Halo destination indices must be contiguous.");
                 }
             }
+            if (std::find(received.begin(),received.end(),uint8_t(0))!=received.end())
+                throw std::runtime_error("Missing incoming transfer halo slot.");
+            if (g+1<ng && l+1<nlev) {
+                const Level& other=Gs[g+1].levels[l];
+                if (other.nx!=L.nx || other.ny!=L.ny || other.nz!=L.nz)
+                    throw std::runtime_error("Shared-node peers have different grid geometry.");
+                for (int i=0;i<L.numNodes;++i) {
+                    const int j=other.h_nodMapForward[L.h_nodGridId[i]-1];
+                    if (j<=0 || j>other.numNodes) continue;
+                    if (L.globalNodeIds[i]!=other.globalNodeIds[j-1])
+                        throw std::runtime_error("Shared normal node global IDs disagree.");
+                    for (int c=0;c<3;++c)
+                        if (L.h_dK[3*i+c]!=other.h_dK[3*(j-1)+c])
+                            throw std::runtime_error("Shared normal node has different Jacobi diagonals on adjacent GPUs.");
+                }
+            }
         }
-        Level& L=Gs[g].levels[0];
+        const Level& L=Gs[g].levels[0];
         for (bool right : {false,true}) {
-            InterfaceSide& S=right?L.rightInterface:L.leftInterface;
-            if (S.sendLocal.empty()) continue;
-            if (S.neighborGPU<0) throw std::runtime_error("Interface on an external boundary.");
+            const InterfaceSide& S=right?L.rightInterface:L.leftInterface;
+            if (S.neighborGPU<0) {
+                if (!S.sendLocal.empty()) throw std::runtime_error("Interface on an external boundary.");
+                continue;
+            }
             const Level& dst=Gs[S.neighborGPU].levels[0];
+            if (dst.nx!=L.nx || dst.ny!=L.ny || dst.nz!=L.nz)
+                throw std::runtime_error("Finest interface peers have different grid geometry.");
+            const InterfaceSide& reverse=right?dst.leftInterface:dst.rightInterface;
+            if (S.sendLocal!=reverse.sendDestLocal || S.sendDestLocal!=reverse.sendLocal)
+                throw std::runtime_error("Finest interface maps are not reciprocal.");
+            std::vector<uint8_t> seen(L.numNodes,0);
             for (size_t j=0;j<S.sendLocal.size();++j) {
                 const int a=S.sendLocal[j]-1,b=S.sendDestLocal[j]-1;
-                if (b<0 || b>=dst.numNodes ||
-                    L.globalNodeIds[a]!=dst.globalNodeIds[b])
-                    throw std::runtime_error("Interface source and destination global IDs disagree.");
+                if (b<0 || b>=dst.numNodes || L.globalNodeIds[a]!=dst.globalNodeIds[b] ||
+                    L.h_nodGridId[a]!=dst.h_nodGridId[b] || seen[a]++)
+                    throw std::runtime_error("Invalid finest shared-node interface mapping.");
+            }
+            for (int i=0;i<L.numNodes;++i) {
+                const int j=dst.h_nodMapForward[L.h_nodGridId[i]-1];
+                const bool shared=j>0 && j<=dst.numNodes;
+                if (shared != (seen[i]!=0))
+                    throw std::runtime_error("Finest interface does not cover every replicated normal node.");
             }
         }
     }
-    // Reject incomplete halo maps rather than silently computing with stale ghosts.
-    for (int l=0;l<nlev;++l) {
-        for (int g=0;g+1<ng;++g) {
-            const Level& left=Gs[g].levels[l];
-            const Level& right=Gs[g+1].levels[l];
-            std::unordered_map<int32_t,int> positions;
-            for (int j=0;j<right.numNodes;++j)
-                positions.emplace(right.globalNodeIds[j],j);
-            for (int i=0;i<left.numNodes;++i) {
-                const auto it=positions.find(left.globalNodeIds[i]);
-                if (it==positions.end()) continue;
-                const int j=it->second;
-                const bool leftOwner=left.ownedMask[i]!=0;
-                const bool rightOwner=right.ownedMask[j]!=0;
-                if (leftOwner == rightOwner)
-                    throw std::runtime_error("A shared node must have exactly one owner.");
-                const HaloSide& send=leftOwner?left.right:right.left;
-                const int source=leftOwner?i+1:j+1;
-                const int target=leftOwner?j+1:i+1;
-                bool found=false;
-                for (size_t k=0;k<send.sendLocal.size();++k)
-                    if (send.sendLocal[k]==source && send.sendDestLocal[k]==target) {
-                        found=true;break;
-                    }
-                if (!found) throw std::runtime_error(
-                    "Missing owner-to-ghost halo entry for a shared global node.");
-            }
-        }
-    }
+    // Replicated NORMAL nodes are not transfer ghosts. Both GPUs compute
+    // their restriction values from the complete same stencil; shared KbyU
+    // contributions are summed through the separate InterfaceSide mappings.
     for (int g=0;g<ng;++g) {
         Level& L=Gs[g].levels.front();
         if (g>0) L.leftInterface.recvLocal=Gs[g-1].levels.front().rightInterface.sendDestLocal;
@@ -1487,6 +1515,8 @@ static void initializeGPUHierarchy(std::vector<singleGPUData>& Gs,
         L.leftInterface.recvCount=int(L.leftInterface.recvLocal.size());
         L.rightInterface.recvCount=int(L.rightInterface.recvLocal.size());
         Gs[g].size=calculateRequiredGPUBytes(Gs[g]);
+        mexPrintf("GPU %d: validated hierarchy, workspace %.2f MiB (excluding cuDSS/NCCL)\n",
+                  g, double(Gs[g].size)/(1024.0*1024.0));
     }
 
     // Convert MATLAB sparse CSC to cuDSS CSR of transpose (same for SPD K).
@@ -1592,12 +1622,12 @@ static void initializeGPUs(std::vector<singleGPUData>& Gs, GlobalCoarseSolve& C)
         Level& fine=G.levels.front();
         fine.d_eleModulus=takeD(fine.numElements);
         for (int l=0;l+1<G.numLevels;++l) G.levels[l].d_dK=takeD(G.levels[l].numDOFs);
-        G.d_y=takeD(fine.numDOFs); G.d_r=takeD(fine.numDOFs);
+        G.d_y=takeD(fine.numDOFs); G.d_r=takeD(bufferedDOFs(fine));
         G.d_p=takeD(fine.numDOFs); G.d_Ap=takeD(fine.numDOFs);
         fine.d_rhs=G.d_r; fine.d_x=G.d_Ap;
         for (int l=1;l<G.numLevels;++l) {
-            G.levels[l].d_rhs=takeD(G.levels[l].numDOFs);
-            G.levels[l].d_x=takeD(G.levels[l].numDOFs);
+            G.levels[l].d_rhs=takeD(bufferedDOFs(G.levels[l]));
+            G.levels[l].d_x=takeD(bufferedDOFs(G.levels[l]));
         }
         G.d_dotPartials=takeD(G.partialCount); G.d_dotScalar=takeD(1);
         for (Level& L : G.levels)
@@ -2142,50 +2172,52 @@ static void applyVcycle(
         CUDA_CHECK(cudaDeviceSynchronize());
         workerBarrier();
 
-        // Send coarse residual to right GPU.
-        if (coarse.right.neighborGPU >= 0)
-        {
-            const int neighbor = coarse.right.neighborGPU;
+        // The coarsest RHS is gathered from normal owners only.
+        if (fineIndex + 1 < lastLevel) {
+            // Send coarse residual to right GPU.
+            if (coarse.right.neighborGPU >= 0)
+            {
+                const int neighbor = coarse.right.neighborGPU;
 
-            sendOneSideHalo(
-                G.deviceId,
-                coarse.right,
-                coarse.d_rhs,
-                neighbor,
-                gpuData[neighbor].levels[fineIndex + 1].d_rhs,
-                streams.rightStream
+                sendOneSideHalo(
+                    G.deviceId,
+                    coarse.right,
+                    coarse.d_rhs,
+                    neighbor,
+                    gpuData[neighbor].levels[fineIndex + 1].d_rhs,
+                    streams.rightStream
 
-            );
+                );
+            }
+
+            // Send coarse residual to left GPU.
+            if (coarse.left.neighborGPU >= 0)
+            {
+                const int neighbor = coarse.left.neighborGPU;
+
+                sendOneSideHalo(
+                    G.deviceId,
+                    coarse.left,
+                    coarse.d_rhs,
+                    neighbor,
+                    gpuData[neighbor].levels[fineIndex + 1].d_rhs,
+                    streams.leftStream
+                );
+            }
+
+            // Wait for both outgoing transfers.
+            if (coarse.right.neighborGPU >= 0)
+            {
+                CUDA_CHECK(cudaStreamSynchronize(streams.rightStream));
+            }
+
+            if (coarse.left.neighborGPU >= 0)
+            {
+                CUDA_CHECK(cudaStreamSynchronize(streams.leftStream));
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            workerBarrier();
         }
-
-        // Send coarse residual to left GPU.
-        if (coarse.left.neighborGPU >= 0)
-        {
-            const int neighbor = coarse.left.neighborGPU;
-
-            sendOneSideHalo(
-                G.deviceId,
-                coarse.left,
-                coarse.d_rhs,
-                neighbor,
-                gpuData[neighbor].levels[fineIndex + 1].d_rhs,
-                streams.leftStream
-            );
-        }
-
-        // Wait for both outgoing transfers.
-        if (coarse.right.neighborGPU >= 0)
-        {
-            CUDA_CHECK(cudaStreamSynchronize(streams.rightStream));
-        }
-
-        if (coarse.left.neighborGPU >= 0)
-        {
-            CUDA_CHECK(cudaStreamSynchronize(streams.leftStream));
-        }
-        CUDA_CHECK(cudaDeviceSynchronize());
-        workerBarrier();
-
     }
     // Assemble global coarse residual into global coarse residual on GPU 0.
     // All GPUs participate.
@@ -2451,19 +2483,11 @@ static void applyFinestOperator(
 
     Level& finest = G.levels[0];
 
-    // Before SpMV, exchange x ghost values. Use matching neighbor vector.
+    // KbyU reads normal-local element nodes only. Transfer halos must never
+    // be copied into d_y or d_p, which intentionally have normal capacity.
+    // Shared normal values start identical and receive identical assembled
+    // operator contributions and PCG updates (full diagonal and full transfers).
     CUDA_CHECK(cudaDeviceSynchronize());
-    workerBarrier();
-    for (const bool right : {true, false}) {
-        HaloSide& side = right ? finest.right : finest.left;
-        if (side.neighborGPU < 0 || side.sendLocal.empty()) continue;
-        const singleGPUData& neighbor = gpuData[side.neighborGPU];
-        double* dst = (d_x == G.d_y) ? neighbor.d_y : neighbor.d_p;
-        sendOneSideHalo(G.deviceId, side, d_x, side.neighborGPU, dst,
-                            right ? streams.rightStream : streams.leftStream);
-    }
-    if (finest.right.neighborGPU >= 0) CUDA_CHECK(cudaStreamSynchronize(streams.rightStream));
-    if (finest.left.neighborGPU >= 0) CUDA_CHECK(cudaStreamSynchronize(streams.leftStream));
     workerBarrier();
 
     const int gridSize = gridSizeFor(finest.numNodes, blockSize);
@@ -2782,6 +2806,8 @@ static void runMGPCG(
         try
         {
 
+        if (omp_get_num_threads()!=numGPUs)
+            throw std::runtime_error("OpenMP did not create one worker per GPU.");
         singleGPUData& solver = gpuData[g];
 
         CUDA_CHECK(cudaSetDevice(solver.deviceId));
@@ -3141,6 +3167,7 @@ static void createMATLABOutputs(const std::vector<singleGPUData>& Gs,
     double* out=static_cast<double*>(mxGetData(plhs[0]));
     const size_t globalDOFs=mxGetNumberOfElements(bMx);
     std::fill(out,out+globalDOFs,0.0);
+    std::vector<std::pair<size_t,double>> replicas;
     for (const singleGPUData& G: Gs) {
         CUDA_CHECK(cudaSetDevice(G.deviceId));
         const Level& fine=G.levels.front();
@@ -3148,13 +3175,28 @@ static void createMATLABOutputs(const std::vector<singleGPUData>& Gs,
         CUDA_CHECK(cudaMemcpy(local.data(),G.d_y,size_t(fine.numDOFs)*sizeof(double),
                               cudaMemcpyDeviceToHost));
         for (int i=0;i<fine.numNodes;++i) {
-            if (!fine.ownedMask[i]) continue;
             const size_t to=3*size_t(fine.globalNodeIds[i]-1), from=3*size_t(i);
-            for (int c=0;c<3;++c) out[to+c]=local[from+c];
+            if (fine.ownedMask[i]) {
+                for (int c=0;c<3;++c) out[to+c]=local[from+c];
+            } else if (nlhs>=4) {
+                for (int c=0;c<3;++c) replicas.emplace_back(to+c,local[from+c]);
+            }
         }
     }
     if (nlhs>=2) plhs[1]=mxCreateDoubleScalar(double(Gs[0].iterations));
     if (nlhs>=3) plhs[2]=mxCreateDoubleScalar(Gs[0].relativeResidual);
+    if (nlhs>=4) {
+        double scale=std::numeric_limits<double>::epsilon(), discrepancy=0.0;
+        for (size_t i=0;i<globalDOFs;++i) {
+            if (!std::isfinite(out[i])) throw std::runtime_error("Non-finite global solution.");
+            scale=std::max(scale,std::abs(out[i]));
+        }
+        for (const auto& entry:replicas) {
+            if (!std::isfinite(entry.second)) throw std::runtime_error("Non-finite shared solution.");
+            discrepancy=std::max(discrepancy,std::abs(entry.second-out[entry.first]));
+        }
+        plhs[3]=mxCreateDoubleScalar(discrepancy/scale);
+    }
 }
 
 void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[])
@@ -3162,9 +3204,9 @@ void mexFunction(int nlhs, mxArray* plhs[], int nrhs, const mxArray* prhs[])
     for (int i=0;i<nlhs;++i) plhs[i]=nullptr;
     if (nrhs!=5)
         mexErrMsgIdAndTxt("mgpcg_gpu:nrhs",
-            "Usage: [y, iterations, relativeResidual] = mgpcg_multigpu(b, tolerance, maxIterations, y0, H)");
-    if (nlhs<1 || nlhs>3)
-        mexErrMsgIdAndTxt("mgpcg_gpu:nlhs","One to three outputs are supported.");
+            "Usage: [y, iterations, relativeResidual, sharedMismatch] = mgpcg_multigpu(b, tolerance, maxIterations, y0, H)");
+    if (nlhs<1 || nlhs>4)
+        mexErrMsgIdAndTxt("mgpcg_gpu:nlhs","One to four outputs are supported.");
     if (!mxIsDouble(prhs[1]) || mxIsComplex(prhs[1]) || mxGetNumberOfElements(prhs[1])!=1 ||
         !mxIsDouble(prhs[2]) || mxIsComplex(prhs[2]) || mxGetNumberOfElements(prhs[2])!=1)
         mexErrMsgIdAndTxt("mgpcg_gpu:input","Tolerance and maxIterations must be real double scalars.");

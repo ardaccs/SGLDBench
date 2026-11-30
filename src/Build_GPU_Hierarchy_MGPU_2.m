@@ -12,7 +12,7 @@ function H = Build_GPU_Hierarchy_MGPU_2(meshHierarchy_, numGPUs, solverData)
 %                                                     ID for every active node
 %   meshHierarchy_(l).resX/.resY/.resZ            : full-domain grid dimensions
 %   meshHierarchy_(l).diagK                       : global 3*N double vector,
-%                                                     unless P.diagK is present
+%                                                     P.diagK is a fallback if global diagonal is missing
 %   meshHierarchy_(l).spanWidth                   : transfer width l -> l+1,
 %                                                     or inferred from dimensions
 %   P.nodeToElements, P.eNodMat                   : LOCAL int32 connectivity
@@ -25,9 +25,9 @@ function H = Build_GPU_Hierarchy_MGPU_2(meshHierarchy_, numGPUs, solverData)
 %   can be fields of solverData, meshHierarchy_(1), or meshHierarchy_(end)
 %   (searched in that order). Fixed DOF IDs can likewise be supplied globally
 %   in solverData.fixedDOFIds or meshHierarchy_(1).fixedDOFIds, OR as local
-%   P.fixedDOFIds (preferred, if present).
+%   P.fixedDOFIds (fallback when global IDs are unavailable).
 %
-% OUTPUT CONTRACT (matches multigpu_initialization.inl)
+% OUTPUT CONTRACT (matches Solving_MGPCG_MGPU_local.cu)
 %   H                         scalar struct, with global coarse solver data
 %   H.partitions{g}            per-GPU scalar struct
 %   H.partitions{g}.<array>    int32 per-level vectors / cell arrays
@@ -37,7 +37,7 @@ function H = Build_GPU_Hierarchy_MGPU_2(meshHierarchy_, numGPUs, solverData)
 %   in P.numNodes or P.globalNodeIds.
 %
 % ASSUMPTIONS OF THE DEPLOYED CUDA CODE
-%   - GPUs must be ordered along a *1D* chain; missing halo nodes must be
+%   - GPUs must be ordered along a **1D** chain; missing halo nodes must be
 %     available on an immediately adjacent GPU.
 %   - Finest-level shared nodes can appear anywhere: global reductions use
 %     ownedNodeMask. Each global node must have exactly one owner.
@@ -48,8 +48,7 @@ function H = Build_GPU_Hierarchy_MGPU_2(meshHierarchy_, numGPUs, solverData)
 %     already incorporated contributions from neighboring partitions.
 %   - This builder DOES NOT change node numbering or assemble coarseKFree.
 %
-% MATLAB output is for the previous multi-GPU C++ initialization INL, *not*
-% for the original empty initializeGPUHierarchy() stubs.
+% MATLAB output uses flat int32 halo cells and finest interface vectors.
     if nargin < 3
         solverData = struct();
     end
@@ -166,10 +165,10 @@ function H = Build_GPU_Hierarchy_MGPU_2(meshHierarchy_, numGPUs, solverData)
         Q.diagK = cell(numLevels, 1);
         Q.globalNodeIds = cell(numLevels, 1);
         Q.ownedNodeMask = cell(numLevels, 1);
-        Q.leftHaloSendLocal = cell(numLevels, 1);
-        Q.leftHaloSendDestLocal = cell(numLevels, 1);
-        Q.rightHaloSendLocal = cell(numLevels, 1);
-        Q.rightHaloSendDestLocal = cell(numLevels, 1);
+        Q.leftHaloSendLocal = repmat({zeros(0,1,'int32')}, numLevels, 1);
+        Q.leftHaloSendDestLocal = repmat({zeros(0,1,'int32')}, numLevels, 1);
+        Q.rightHaloSendLocal = repmat({zeros(0,1,'int32')}, numLevels, 1);
+        Q.rightHaloSendDestLocal = repmat({zeros(0,1,'int32')}, numLevels, 1);
         Q.leftInterfaceSendLocal = int32([]);
         Q.leftInterfaceSendDestLocal = int32([]);
         Q.rightInterfaceSendLocal = int32([]);
@@ -242,16 +241,18 @@ function H = Build_GPU_Hierarchy_MGPU_2(meshHierarchy_, numGPUs, solverData)
                 Q.eleModulus{l} = zeros(0, 1);
             end
             if l < numLevels
-                if isfield(P, 'diagK') && ~isempty(P.diagK)
-                    localDiagonal = double(P.diagK(:));
-                else
-                    assert(isfield(M, 'diagK'), ...
-                        'Missing diagK at level %d (global or GPU-local).', l);
-                    diagGlobal = double(M.diagK(:));
+                % A replicated interface node must use the SAME full diagonal
+                % on both GPUs, not its partition's partial element diagonal.
+                if isfield(M, 'diagK') && ~isempty(M.diagK)
+                    diagGlobal = full(double(M.diagK(:)));
                     assert(numel(diagGlobal) == 3*geo(l).numNodes, ...
                         'Global diagK size mismatch at level %d.', l);
                     byNode = reshape(diagGlobal, 3, []);
                     localDiagonal = reshape(byNode(:, double(ids)), [], 1);
+                else
+                    assert(isfield(P, 'diagK') && ~isempty(P.diagK), ...
+                        'Missing diagK at level %d (global or GPU-local).', l);
+                    localDiagonal = full(double(P.diagK(:)));
                 end
                 assert(numel(localDiagonal) == 3*n && ...
                        all(isfinite(localDiagonal)) && all(localDiagonal ~= 0), ...
@@ -264,7 +265,7 @@ function H = Build_GPU_Hierarchy_MGPU_2(meshHierarchy_, numGPUs, solverData)
         % Convert GLOBAL fixed DOFs to partition-LOCAL finest DOFs, or use the
         % explicit P.fixedDOFIds (already local). Always preserve 1-based IDs.
         P1 = meshHierarchy_(1).partitions{g};
-        if isfield(P1, 'fixedDOFIds') && ~isempty(P1.fixedDOFIds)
+        if isempty(globalFixed) && isfield(P1, 'fixedDOFIds') && ~isempty(P1.fixedDOFIds)
             Q.fixedDOFIds = checkedIds(P1.fixedDOFIds, double(Q.numDOFs(1)), ...
                                        sprintf('GPU %d fixedDOFIds', g));
         else
@@ -435,7 +436,7 @@ function H = Build_GPU_Hierarchy_MGPU_2(meshHierarchy_, numGPUs, solverData)
 end
 function ids = transferDependencyIds(l, g, parts, geo, span)
 % All global normal/ghost node IDs required by CUDA transfer kernels at l.
-    required = int32([]);
+    required = false(geo(l).numNodes, 1);
     L = numel(geo);
     if l < L
         % Restriction l -> l+1: gather fine residual near local coarse nodes.
@@ -452,7 +453,8 @@ function ids = transferDependencyIds(l, g, parts, geo, span)
                             xc>=0 & xc<=fine.nx & zc>=0 & zc<=fine.nz;
                     idx = 1+yc(valid)+(fine.ny+1)*xc(valid)+ ...
                           (fine.ny+1)*(fine.nx+1)*zc(valid);
-                    required = [required; fine.forward(idx(:))]; %#ok<AGROW>
+                    hits = fine.forward(idx(:));
+                    required(double(hits(hits > 0))) = true;
                 end
             end
         end
@@ -475,12 +477,13 @@ function ids = transferDependencyIds(l, g, parts, geo, span)
                             (dz==0 | rz~=0);
                     idx = 1+yc(valid)+(coarse.ny+1)*xc(valid)+ ...
                           (coarse.ny+1)*(coarse.nx+1)*zc(valid);
-                    required = [required; coarse.forward(idx(:))]; %#ok<AGROW>
+                    hits = coarse.forward(idx(:));
+                    required(double(hits(hits > 0))) = true;
                 end
             end
         end
     end
-    ids = unique(required(required>0), 'stable');
+    ids = int32(find(required));
 end
 function [y, x, z] = gridCoords(gridIds, G)
     zero = double(gridIds(:)) - 1;

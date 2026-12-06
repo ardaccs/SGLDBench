@@ -239,7 +239,7 @@ __global__ void scatterSelectedDOFsKernel(
     if (i < count)
         fullVector[selectedDOFIds[i] - 1] = selectedVector[i];
 }
-
+// TODO--->Combine Coarse+Fine
 __global__ void dampedJacobiSmootherKernelFine(
     const double* __restrict__ r,
     const double* __restrict__ diagK,

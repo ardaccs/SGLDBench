@@ -134,7 +134,8 @@ static void initializeGPUData(const mxArray* hierarchyMx, const mxArray* bMx, co
         }
 
         //TODO. Update so that this works for more than 2 GPUs. For now, we only support 2 GPUs, so we can assume that the other GPU is the one that owns the shared nodes.
-        // For two GPUs:
+        // Fot more than 2 gpus maybe we coudl
+        // For two GPUs: ALLREDUCE the shared nodes across all GPUs, and then each GPU can read the shared nodes from the ALLREDUCE result. This would require a new kernel to perform the ALLREDUCE operation on the shared nodes across all GPUs.
         //
         // GPU 0 reads H(1).sharedNodesLocal{2}
         // GPU 1 reads H(2).sharedNodesLocal{1}

@@ -167,7 +167,12 @@ struct coarsestLevelData
     double* d_coarseRHS = nullptr;
     double* d_coarseX = nullptr;
 
-    cudssHandle_t d_cudssHandle = nullptr;
+    cudssHandle_t cudssHandle = nullptr;
+    cudssConfig_t cudssConfig = nullptr;
+    cudssData_t cudssData = nullptr;
+    cudssMatrix_t cudssA = nullptr;
+    cudssMatrix_t cudssB = nullptr;
+    cudssMatrix_t cudssX = nullptr;
 
     // All allocated on GPU 0.
     std::vector<double*> d_recvResidual;
@@ -182,6 +187,9 @@ struct coarsestLevelData
     double* d_globalRHS = nullptr;
     double* d_globalX = nullptr;
 
+    double* d_coarseRhsFree = nullptr;
+    double* d_coarseXFree = nullptr;
+    double* d_coarseFreeDOFIds = nullptr;
     int globalNumDOFs = 0;
 };
 
@@ -822,7 +830,10 @@ __global__ void gatherGlobalCoarseResidualKernel(
     
     const int src = 3 * i;
     const int dst = 3 * (globalNodeIds[i] - 1);
-
+    // Todo->The coarsest-level assembly requires a clear ownership rule: 
+    //If two GPU partitions supply values for the same global coarse node, 
+    //one overwrites the other. That is correct only if you have already assigned 
+    //ownership and each global node is written exactly once.
     globalResidual[dst]     = localResidual[src];
     globalResidual[dst + 1] = localResidual[src + 1];
     globalResidual[dst + 2] = localResidual[src + 2];
@@ -1255,25 +1266,17 @@ static void globalNorm(
 }
 
 static void solveCoarsest(
-    singleGPUData& solver,
+    coarsestLevelData& solver,
     const double* d_rhs,
     double* d_x)
 {
-    constexpr int blockSize = 256;
-    const int n =
-        solver.numCoarseFreeDOFs;
+    constexpr int n = solver.numCoarseFreeDOFs;
     const int gridSize =
         gridSizeFor(
             n,
             blockSize);
 
-    CUDA_CHECK(
-        cudaMemset(
-            d_x,
-            0,
-            static_cast<size_t>(
-                solver.levels.back().numDOFs) *
-                sizeof(double)));
+    CUDA_CHECK(cudaMemset(d_x, 0, static_cast<size_t>(n * sizeof(double blockSize = 256; const int n =))));
 
     CUDA_CHECK(
         cudaMemset(
@@ -1310,7 +1313,7 @@ static void solveCoarsest(
 }
 
 static void destroySolver(
-    SolverContext& solver) noexcept
+    coarsestLevelData& solver) noexcept
 {
     if (solver.cudssA != nullptr)
     {
@@ -1468,7 +1471,6 @@ static void broadcastCoarseSolution(
 
 static void assembleGlobalCoarseResidual(
     singleGPUData& G,
-    GlobalCoarseSolve& C,
     const std::vector<ncclComm_t>& comms)
 {
     constexpr int rootGPU = 0;
@@ -1478,7 +1480,7 @@ static void assembleGlobalCoarseResidual(
     const int lastLevel = G.numLevels - 1;
     const Level& coarse = G.levels[lastLevel];
 
-    const int localDOFs = 3 * C.localNodeCounts[rank];
+    const int localDOFs = 3 * coarse.numNodes;
 
     if (rank == rootGPU)
     {
@@ -1486,7 +1488,7 @@ static void assembleGlobalCoarseResidual(
         if (localDOFs > 0)
         {
             CUDA_CHECK(cudaMemcpyAsync(
-                C.d_recvResidual[rootGPU],
+                G.coarsestLevel.d_recvResidual[rootGPU],
                 coarse.d_rhs,
                 static_cast<size_t>(localDOFs) * sizeof(double),
                 cudaMemcpyDeviceToDevice,
@@ -1499,13 +1501,13 @@ static void assembleGlobalCoarseResidual(
 
         for (int g = 1; g < G.numGPUs; ++g)
         {
-            const int count = 3 * C.localNodeCounts[g];
+            const int count = 3 * G.coarsestLevel.localNodeCounts[g];
 
             if (count == 0)
                 continue;
 
             NCCL_CHECK(ncclRecv(
-                C.d_recvResidual[g],
+                G.coarsestLevel.d_recvResidual[g],
                 count,
                 ncclDouble,
                 g,
@@ -1535,16 +1537,16 @@ static void assembleGlobalCoarseResidual(
     {
         // Reset the global RHS.
         CUDA_CHECK(cudaMemsetAsync(
-            C.d_globalRHS,
+            G.coarsestLevel.d_globalRHS,
             0,
-            static_cast<size_t>(C.globalNumDOFs) * sizeof(double),
+            static_cast<size_t>(G.coarsestLevel.globalNumDOFs) * sizeof(double),
             0
         ));
 
         // Copy each partition into global ordering.
         for (int g = 0; g < G.numGPUs; ++g)
         {
-            const int n = C.localNodeCounts[g];
+            const int n = G.coarsestLevel.localNodeCounts[g];
 
             if (n == 0)
                 continue;
@@ -1553,9 +1555,9 @@ static void assembleGlobalCoarseResidual(
 
             gatherGlobalCoarseResidualKernel
                 <<<grid, blockSize, 0>>>(
-                    C.d_recvResidual[g],
-                    C.d_globalRHS,
-                    C.d_globalNodeIds[g],
+                    G.coarsestLevel.d_recvResidual[g],
+                    G.coarsestLevel.d_globalRHS,
+                    G.coarsestLevel.d_globalNodeIds[g],
                     n
                 );
 
@@ -1578,7 +1580,17 @@ static void sendOneSideHalo(
 {
     if (S.sendLocal.empty() || neighborDeviceId < 0)
         return;
+    //Todo---> Remove this check later. And maybe put it in the validation or initialization function.
+    if (S.sendLocal.size() != S.sendDestLocal.size()) {
+        throw std::runtime_error("Halo index count mismatch");
+    }
 
+    for (size_t j = 1; j < S.sendDestLocal.size(); ++j) {
+        if (S.sendDestLocal[j] != S.sendDestLocal[j - 1] + 1) {
+            throw std::runtime_error(
+                "Non-contiguous sendDestLocal: halo memcpy is invalid");
+        }
+    }
     const int count = static_cast<int>(S.sendLocal.size());
     const int grid = gridSizeFor(count, 256);
 
@@ -1592,7 +1604,10 @@ static void sendOneSideHalo(
 
     // Destination offset in the neighbor's buffer (MATLAB 1-based index)
     const size_t offset = 3 * static_cast<size_t>(S.sendDestLocal[0] - 1);
-
+    if (j && dest != S->sendDestLocal[j-1] + 1) {
+        throw std::runtime_error(
+            "sendDestLocal must be contiguous in the halo buffer.");
+    }
     copyBoundaryToHalo(
         sourceDeviceId,
         S.d_sendBuffer,
@@ -1778,14 +1793,13 @@ static void applyVcycle(
     // All GPUs participate.
     assembleGlobalCoarseResidual(
         G,
-        globalCoarse,
         ncclComms
     );
     // Solve the coarsest level on GPU 0 only.
     if (G.deviceId == 0)
     {
         solveCoarsest(
-            G,
+            globalCoarse,
             globalCoarse.d_globalRHS,
             globalCoarse.d_globalX
         );

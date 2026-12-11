@@ -12,7 +12,7 @@
     do {                                                                     \
         cudaError_t err__ = (call);                                           \
         if (err__ != cudaSuccess) {                                           \
-            mexErrMsgIdAndTxt("kbyu_single_gpu:cuda",                         \
+            mexErrMsgIdAndTxt("restriction_kernel:cuda",                         \
                 "CUDA error at %s:%d: %s",                                   \
                 __FILE__, __LINE__, cudaGetErrorString(err__));               \
         }                                                                    \

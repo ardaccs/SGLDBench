@@ -11,7 +11,7 @@ if ~exist(outPath_, 'dir'), mkdir(outPath_); end
 %%1. Data Loading
 tStart = tic;
 MdlSelect = 'Bone'; %% Bone, Part, Part2, Part3, Bracket_GE, Molar, Fertility, Hanger, TopOptiShape
-IO_LoadBuiltInDatasets(MdlSelect, 512);
+IO_LoadBuiltInDatasets(MdlSelect, 512, 1);
 disp(['Prepare Voxel Model Costs: ', sprintf('%10.3g',toc(tStart)) 's']);
 
 % figure; view(gca,3);
@@ -22,7 +22,7 @@ disp(['Prepare Voxel Model Costs: ', sprintf('%10.3g',toc(tStart)) 's']);
 %% 2. Setup FEA
 tStart = tic;
 FEA_ApplyBoundaryCondition();
-FEA_SetupVoxelBased();
+FEA_SetupVoxelBased(1);
 densityField = ones(meshHierarchy_(1).numElements,1); %%fully solid domain
 meshHierarchy_(1).eleModulus = TopOpti_MaterialInterpolationSIMP(densityField(:));
 disp(['Setup FEA Costs: ', sprintf('%10.3g',toc(tStart)) 's']);

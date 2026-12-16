@@ -644,7 +644,9 @@ __global__ void restrictResidualKernel(
         if (fineZ < 0 || fineZ >= fineNzNodes)
             continue;
 
-        double wz = 1.0 - double(abs(dz)) / double(spanWidth);
+        int wz_0 = spanWidth - abs(dz);
+        double wz = double(wz_0) / spanWidth;
+
         #pragma unroll
         for (int dx = -radius; dx <= radius; ++dx)
         {
@@ -653,7 +655,9 @@ __global__ void restrictResidualKernel(
             if (fineX < 0 || fineX >= fineNxNodes)
                 continue;
 
-            double wx = 1.0 - double(abs(dx)) / double(spanWidth);
+            int wx_0 = spanWidth - abs(dx);
+            double wx = double(wx_0) / spanWidth;
+
             #pragma unroll
             for (int dy = -radius; dy <= radius; ++dy)
             {
@@ -662,7 +666,8 @@ __global__ void restrictResidualKernel(
                 if (fineY < 0 || fineY >= fineNyNodes)
                     continue;
 
-                double wy = 1.0 - double(abs(dy)) / double(spanWidth);
+                int wy_0 = spanWidth - abs(dy);
+                double wy = double(wy_0) / spanWidth;
 
                 int fineGridId =
                     fineY
@@ -680,11 +685,9 @@ __global__ void restrictResidualKernel(
 
                 int input = 3 * fineNode;
 
-                resultX += weight * fineResidual[input + 0];
-
-                resultY += weight * fineResidual[input + 1];
-
-                resultZ += weight * fineResidual[input + 2];
+                resultX = _fma_rn(weight, fineResidual[input + 0], resultX);
+                resultY = _fma_rn(weight, fineResidual[input + 1], resultY);
+                resultZ = _fma_rn(weight, fineResidual[input + 2], resultZ);
             }
         }
     }

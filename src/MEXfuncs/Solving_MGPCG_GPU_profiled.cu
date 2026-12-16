@@ -1842,7 +1842,7 @@ static void applyVcycle(
     const double* d_fineResidual,
     double* d_fineCorrection)
 {
-    constexpr int blockSize = 256;
+    constexpr int blockSize = 512;
     const int lastLevel = solver.numLevels - 1;
 
     Level& finest = solver.levels[0];

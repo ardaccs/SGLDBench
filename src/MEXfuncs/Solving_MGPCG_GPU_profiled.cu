@@ -383,24 +383,19 @@ __global__ void kbyu_kernel(
         double y2 = 0.0;
 
         double Ee = E[elem];
-        // Compute only the 3 rows needed for this node:
-        //
-        //   [y0 y1 y2]^T = Ke(row0:row0+2, :) * Ue
-        //
-        // Ke(row, col) in MATLAB column-major:
-        //
-        //   Ke[row + col*24]
+
         #pragma unroll
         for (int c = 0; c < 24; ++c)
         {
-            double Ee_u = Ee * Ue[c];
-
-            sum0 = __fma_rn(c_Ke[row0 + c * 24],       Ee_u, sum0);
-            sum1 = __fma_rn(c_Ke[(row0 + 1) + c * 24], Ee_u, sum1);
-            sum2 = __fma_rn(c_Ke[(row0 + 2) + c * 24], Ee_u, sum2);
+            y0 = __fma_rn(c_Ke[row0 + c * 24], Ue[c], y0);
+            y1 = __fma_rn(c_Ke[row0 + 1 + c * 24], Ue[c], y1);
+            y2 = __fma_rn(c_Ke[row0 + 2 + c * 24], Ue[c], y2);
         }
+
+        sum0 = __fma_rn(Ee, y0, sum0);
+        sum1 = __fma_rn(Ee, y1, sum1);
+        sum2 = __fma_rn(Ee, y2, sum2);
     }
-    
     int out = 3 * node;
     Y[out + 0] = sum0;
     Y[out + 1] = sum1;

@@ -17,6 +17,10 @@
 // Elementary stiffness matrix (24 x 24 doubles = 4608 bytes).
 __constant__ double c_Ke[24 * 24];
 
+// Precomputed restriction stencil weights (dz, dx, dy order).
+__constant__ double stencilWeights2[27];
+__constant__ double stencilWeights4[343];
+
 static std::runtime_error makeCudaError(
     cudaError_t status,
     const char* expression,
@@ -590,6 +594,27 @@ __global__ void interpolateResidualKernel(
     fineResidual[output + 2] += resultZ;
 }
 
+static void initializeRestrictionWeights()
+{
+    double weights2[27];
+    double weights4[343];
+    for (int spanWidth = 2; spanWidth <= 4; spanWidth *= 2)
+    {
+        double* weights = (spanWidth == 2) ? weights2 : weights4;
+        const int radius = spanWidth - 1;
+        const double invSpanCubed = 1.0 / double(spanWidth * spanWidth * spanWidth);
+        int index = 0;
+        for (int dz = -radius; dz <= radius; ++dz)
+            for (int dx = -radius; dx <= radius; ++dx)
+                for (int dy = -radius; dy <= radius; ++dy)
+                    weights[index++] = double((spanWidth - std::abs(dz)) *
+                                              (spanWidth - std::abs(dx)) *
+                                              (spanWidth - std::abs(dy))) * invSpanCubed;
+    }
+    CUDA_CHECK(cudaMemcpyToSymbol(stencilWeights2, weights2, sizeof(weights2)));
+    CUDA_CHECK(cudaMemcpyToSymbol(stencilWeights4, weights4, sizeof(weights4)));
+}
+
 __global__ void restrictResidualKernel(
     const int* __restrict__ coarseNodeGridId,
     const int* __restrict__ fineNodeMapForward,
@@ -630,9 +655,7 @@ __global__ void restrictResidualKernel(
 
     int radius = spanWidth - 1;
 
-    // Normalization factor for the entire stencil
-    double invSpanCubed =
-        1.0 / double(spanWidth * spanWidth * spanWidth);
+    const int stencilWidth = 2 * spanWidth - 1;
 
     double resultX = 0.0;
     double resultY = 0.0;
@@ -646,7 +669,7 @@ __global__ void restrictResidualKernel(
         if (fineZ < 0 || fineZ >= fineNzNodes)
             continue;
 
-        int wz = spanWidth - abs(dz);
+        const int stencilZ = (dz + radius) * stencilWidth * stencilWidth;
 
         #pragma unroll
         for (int dx = -radius; dx <= radius; ++dx)
@@ -656,10 +679,7 @@ __global__ void restrictResidualKernel(
             if (fineX < 0 || fineX >= fineNxNodes)
                 continue;
 
-            int wx = spanWidth - abs(dx);
-
-            // Partial integer weight
-            int wxz = wx * wz;
+            const int stencilZX = stencilZ + (dx + radius) * stencilWidth;
 
             #pragma unroll
             for (int dy = -radius; dy <= radius; ++dy)
@@ -668,8 +688,6 @@ __global__ void restrictResidualKernel(
 
                 if (fineY < 0 || fineY >= fineNyNodes)
                     continue;
-
-                int wy = spanWidth - abs(dy);
 
                 int fineGridId =
                     fineY
@@ -683,8 +701,10 @@ __global__ void restrictResidualKernel(
 
                 int fineNode = activeFineNode - 1;
 
-                // Unnormalized integer-valued weight
-                double weight = double(wxz * wy);
+                const int weightIndex = stencilZX + dy + radius;
+                const double weight = (spanWidth == 2)
+                    ? stencilWeights2[weightIndex]
+                    : stencilWeights4[weightIndex];
 
                 int input = 3 * fineNode;
 
@@ -697,10 +717,9 @@ __global__ void restrictResidualKernel(
 
     int output = 3 * coarseNode;
 
-    // Normalize only after accumulation
-    coarseResidual[output + 0] = resultX * invSpanCubed;
-    coarseResidual[output + 1] = resultY * invSpanCubed;
-    coarseResidual[output + 2] = resultZ * invSpanCubed;
+    coarseResidual[output + 0] = resultX;
+    coarseResidual[output + 1] = resultY;
+    coarseResidual[output + 2] = resultZ;
 }
 
 static int gridSizeFor(
@@ -1173,11 +1192,11 @@ static void initializeGPUHierarchy(
 
             const int width = static_cast<int>(spanWidth[levelIndex]);
 
-            if (width <= 0)
+            if (width != 2 && width != 4)
             {
                 mexErrMsgIdAndTxt(
                     "mgpcg_gpu:spanWidth",
-                    "H.spanWidth(%d) must be positive.",
+                    "H.spanWidth(%d) must be 2 or 4 for precomputed restriction weights.",
                     levelIndex + 1);
             }
 
@@ -1556,6 +1575,7 @@ static void initializeGPU(
             c_Ke,
             solver.h_Ke,
             24 * 24 * sizeof(double)));
+    initializeRestrictionWeights();
     nvtxRangePop();
 
     nvtxRangePushA("MGPCG:initializeCuBLAS");

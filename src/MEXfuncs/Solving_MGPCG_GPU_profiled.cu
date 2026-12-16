@@ -621,9 +621,7 @@ __global__ void restrictResidualKernel(
     int coarseGridId = coarseNodeGridId[coarseNode] - 1;
 
     int coarseY = coarseGridId % coarseNyNodes;
-
     int coarseX = (coarseGridId / coarseNyNodes) % coarseNxNodes;
-
     int coarseZ = coarseGridId / (coarseNyNodes * coarseNxNodes);
 
     int fineCenterY = spanWidth * coarseY;
@@ -631,6 +629,10 @@ __global__ void restrictResidualKernel(
     int fineCenterZ = spanWidth * coarseZ;
 
     int radius = spanWidth - 1;
+
+    // Normalization factor for the entire stencil
+    double invSpanCubed =
+        1.0 / double(spanWidth * spanWidth * spanWidth);
 
     double resultX = 0.0;
     double resultY = 0.0;
@@ -644,8 +646,7 @@ __global__ void restrictResidualKernel(
         if (fineZ < 0 || fineZ >= fineNzNodes)
             continue;
 
-        int wz_0 = spanWidth - abs(dz);
-        double wz = double(wz_0) / spanWidth;
+        int wz = spanWidth - abs(dz);
 
         #pragma unroll
         for (int dx = -radius; dx <= radius; ++dx)
@@ -655,8 +656,10 @@ __global__ void restrictResidualKernel(
             if (fineX < 0 || fineX >= fineNxNodes)
                 continue;
 
-            int wx_0 = spanWidth - abs(dx);
-            double wx = double(wx_0) / spanWidth;
+            int wx = spanWidth - abs(dx);
+
+            // Partial integer weight
+            int wxz = wx * wz;
 
             #pragma unroll
             for (int dy = -radius; dy <= radius; ++dy)
@@ -666,8 +669,7 @@ __global__ void restrictResidualKernel(
                 if (fineY < 0 || fineY >= fineNyNodes)
                     continue;
 
-                int wy_0 = spanWidth - abs(dy);
-                double wy = double(wy_0) / spanWidth;
+                int wy = spanWidth - abs(dy);
 
                 int fineGridId =
                     fineY
@@ -681,23 +683,24 @@ __global__ void restrictResidualKernel(
 
                 int fineNode = activeFineNode - 1;
 
-                double weight = wx * wy * wz;
+                // Unnormalized integer-valued weight
+                double weight = double(wxz * wy);
 
                 int input = 3 * fineNode;
 
-                resultX = __fma_rn(weight, fineResidual[input + 0], resultX);
-                resultY = __fma_rn(weight, fineResidual[input + 1], resultY);
-                resultZ = __fma_rn(weight, fineResidual[input + 2], resultZ);
+                resultX = _fma_rn(weight, fineResidual[input + 0], resultX);
+                resultY = _fma_rn(weight, fineResidual[input + 1], resultY);
+                resultZ = _fma_rn(weight, fineResidual[input + 2], resultZ);
             }
         }
     }
 
     int output = 3 * coarseNode;
 
-    coarseResidual[output + 0] = resultX;
-    coarseResidual[output + 1] = resultY;
-    coarseResidual[output + 2] = resultZ;
-
+    // Normalize only after accumulation
+    coarseResidual[output + 0] = resultX * invSpanCubed;
+    coarseResidual[output + 1] = resultY * invSpanCubed;
+    coarseResidual[output + 2] = resultZ * invSpanCubed;
 }
 
 static int gridSizeFor(

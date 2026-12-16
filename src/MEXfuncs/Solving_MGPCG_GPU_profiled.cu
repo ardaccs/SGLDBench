@@ -685,9 +685,9 @@ __global__ void restrictResidualKernel(
 
                 int input = 3 * fineNode;
 
-                resultX = _fma_rn(weight, fineResidual[input + 0], resultX);
-                resultY = _fma_rn(weight, fineResidual[input + 1], resultY);
-                resultZ = _fma_rn(weight, fineResidual[input + 2], resultZ);
+                resultX = __fma_rn(weight, fineResidual[input + 0], resultX);
+                resultY = __fma_rn(weight, fineResidual[input + 1], resultY);
+                resultZ = __fma_rn(weight, fineResidual[input + 2], resultZ);
             }
         }
     }
